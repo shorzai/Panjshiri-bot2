@@ -1,0 +1,198 @@
+import express from "express";
+import { spawn, execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { mkdtemp, readdir, rm, stat } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
+const app = express();
+const exec = promisify(execFile);
+const PORT = process.env.PORT || 3000;
+const API_KEY = process.env.DOWNLOADER_API_KEY;
+
+let active = 0;
+const MAX_ACTIVE = 2;
+
+function authorized(req, res, next) {
+  if (!API_KEY || req.headers["x-api-key"] !== API_KEY) {
+    return res.status(401).json({
+      success: false,
+      error: "Invalid API key"
+    });
+  }
+  next();
+}
+
+function validYouTubeUrl(value) {
+  try {
+    const url = new URL(value);
+    return [
+      "youtube.com",
+      "www.youtube.com",
+      "m.youtube.com",
+      "music.youtube.com",
+      "youtu.be"
+    ].includes(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+app.get("/health", (req, res) => {
+  res.json({ success: true, service: "RAEES YT DOWNLOADER" });
+});
+
+app.get("/api/info", authorized, async (req, res) => {
+  const url = String(req.query.url || "");
+
+  if (!validYouTubeUrl(url)) {
+    return res.status(400).json({
+      success: false,
+      error: "Valid YouTube URL required"
+    });
+  }
+
+  try {
+    const { stdout } = await exec("yt-dlp", [
+      "--dump-single-json",
+      "--no-warnings",
+      "--no-playlist",
+      url
+    ], { timeout: 90000, maxBuffer: 8 * 1024 * 1024 });
+
+    const info = JSON.parse(stdout);
+
+    res.json({
+      success: true,
+      data: {
+        title: info.title,
+        duration: info.duration,
+        thumbnail: info.thumbnail,
+        uploader: info.uploader,
+        webpage_url: info.webpage_url
+      }
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      error: "Could not retrieve video information"
+    });
+  }
+});
+
+app.get("/api/download", authorized, async (req, res) => {
+  const url = String(req.query.url || "");
+  const format = String(req.query.format || "mp3").toLowerCase();
+
+  if (!validYouTubeUrl(url)) {
+    return res.status(400).json({
+      success: false,
+      error: "Valid YouTube URL required"
+    });
+  }
+
+  if (!["mp3", "mp4"].includes(format)) {
+    return res.status(400).json({
+      success: false,
+      error: "Format must be mp3 or mp4"
+    });
+  }
+
+  if (active >= MAX_ACTIVE) {
+    return res.status(429).json({
+      success: false,
+      error: "Downloader is busy. Try again later."
+    });
+  }
+
+  active++;
+  let directory;
+
+  try {
+    directory = await mkdtemp(path.join(os.tmpdir(), "raees-yt-"));
+
+    const output = path.join(directory, "%(title).100B.%(ext)s");
+
+    const args = [
+      "--no-playlist",
+      "--no-warnings",
+      "--restrict-filenames",
+      "-o", output
+    ];
+
+    if (format === "mp3") {
+      args.push("-x", "--audio-format", "mp3", "--audio-quality", "5");
+    } else {
+      args.push(
+        "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
+        "--merge-output-format", "mp4"
+      );
+    }
+
+    args.push(url);
+
+    await new Promise((resolve, reject) => {
+      const child = spawn("yt-dlp", args);
+      let errorText = "";
+
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        reject(new Error("Download timeout"));
+      }, 8 * 60 * 1000);
+
+      child.stderr.on("data", chunk => {
+        errorText += chunk.toString().slice(-2000);
+      });
+
+      child.on("error", error => {
+        clearTimeout(timer);
+        reject(error);
+      });
+
+      child.on("close", code => {
+        clearTimeout(timer);
+        if (code === 0) resolve();
+        else reject(new Error(errorText || "Download failed"));
+      });
+    });
+
+    const files = await readdir(directory);
+    const filename = files.find(name =>
+      name.toLowerCase().endsWith(`.${format}`)
+    );
+
+    if (!filename) {
+      throw new Error("Downloaded file not found");
+    }
+
+    const file = path.join(directory, filename);
+    const details = await stat(file);
+
+    if (details.size > 200 * 1024 * 1024) {
+      throw new Error("File exceeds 200 MB limit");
+    }
+
+    res.download(file, filename, async () => {
+      await rm(directory, { recursive: true, force: true });
+    });
+
+  } catch (error) {
+    if (!res.headersSent) {
+      res.status(500).json({
+        success: false,
+        error: error.message
+      });
+    }
+  } finally {
+    active--;
+    if (directory) {
+      setTimeout(() => {
+        rm(directory, { recursive: true, force: true }).catch(() => {});
+      }, 60000);
+    }
+  }
+});
+
+app.listen(PORT, "0.0.0.0", () => {
+  console.log(`RAEES Downloader running on port ${PORT}`);
+});
