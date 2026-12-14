@@ -42,6 +42,56 @@ app.get("/health", (req, res) => {
   res.json({ success: true, service: "RAEES YT DOWNLOADER" });
 });
 
+
+app.get("/api/search", authorized, async (req, res) => {
+  const query = String(req.query.q || "").trim();
+
+  if (!query || query.length > 200) {
+    return res.status(400).json({
+      success: false,
+      error: "Search query required (max 200 characters)"
+    });
+  }
+
+  try {
+    const { stdout } = await exec("yt-dlp", [
+      "--dump-single-json",
+      "--no-warnings",
+      "--flat-playlist",
+      "ytsearch1:" + query
+    ], { timeout: 90000, maxBuffer: 8 * 1024 * 1024 });
+
+    const result = JSON.parse(stdout);
+    const item = result.entries?.[0];
+
+    if (!item) {
+      return res.status(404).json({
+        success: false,
+        error: "No YouTube result found"
+      });
+    }
+
+    const videoUrl = item.url?.startsWith("http")
+      ? item.url
+      : "https://www.youtube.com/watch?v=" + item.id;
+
+    res.json({
+      success: true,
+      data: {
+        title: item.title,
+        url: videoUrl,
+        duration: item.duration || null,
+        uploader: item.uploader || item.channel || null
+      }
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      error: "YouTube search failed"
+    });
+  }
+});
+
 app.get("/api/info", authorized, async (req, res) => {
   const url = String(req.query.url || "");
 
