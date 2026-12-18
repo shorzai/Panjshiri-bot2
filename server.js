@@ -1,7 +1,7 @@
 import express from "express";
 import { spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtemp, readdir, rm, stat } from "node:fs/promises";
+import { mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -12,6 +12,7 @@ const API_KEY = process.env.DOWNLOADER_API_KEY;
 
 let active = 0;
 const MAX_ACTIVE = 2;
+const MAX_SIZE = 200 * 1024 * 1024;
 
 function authorized(req, res, next) {
   if (!API_KEY || req.headers["x-api-key"] !== API_KEY) {
@@ -38,10 +39,30 @@ function validYouTubeUrl(value) {
   }
 }
 
-app.get("/health", (req, res) => {
-  res.json({ success: true, service: "RAEES YT DOWNLOADER" });
-});
+async function createCookieFile(directory) {
+  const cookies = process.env.YOUTUBE_COOKIES;
 
+  if (!cookies || !cookies.trim()) {
+    throw new Error("YOUTUBE_COOKIES is missing in Render Environment.");
+  }
+
+  const cookieFile = path.join(directory, "cookies.txt");
+
+  await writeFile(
+    cookieFile,
+    cookies.trim() + "\n",
+    { encoding: "utf8", mode: 0o600 }
+  );
+
+  return cookieFile;
+}
+
+app.get("/health", (req, res) => {
+  res.json({
+    success: true,
+    service: "RAEES YT DOWNLOADER"
+  });
+});
 
 app.get("/api/search", authorized, async (req, res) => {
   const query = String(req.query.q || "").trim();
@@ -53,13 +74,22 @@ app.get("/api/search", authorized, async (req, res) => {
     });
   }
 
+  let directory;
+
   try {
+    directory = await mkdtemp(path.join(os.tmpdir(), "raees-search-"));
+    const cookieFile = await createCookieFile(directory);
+
     const { stdout } = await exec("yt-dlp", [
+      "--cookies", cookieFile,
       "--dump-single-json",
       "--no-warnings",
       "--flat-playlist",
       "ytsearch1:" + query
-    ], { timeout: 90000, maxBuffer: 8 * 1024 * 1024 });
+    ], {
+      timeout: 120000,
+      maxBuffer: 8 * 1024 * 1024
+    });
 
     const result = JSON.parse(stdout);
     const item = result.entries?.[0];
@@ -84,11 +114,19 @@ app.get("/api/search", authorized, async (req, res) => {
         uploader: item.uploader || item.channel || null
       }
     });
+
   } catch (error) {
+    console.error("SEARCH ERROR:", error.message);
+
     res.status(500).json({
       success: false,
-      error: "YouTube search failed"
+      error: error.message
     });
+
+  } finally {
+    if (directory) {
+      await rm(directory, { recursive: true, force: true }).catch(() => {});
+    }
   }
 });
 
@@ -102,13 +140,22 @@ app.get("/api/info", authorized, async (req, res) => {
     });
   }
 
+  let directory;
+
   try {
+    directory = await mkdtemp(path.join(os.tmpdir(), "raees-info-"));
+    const cookieFile = await createCookieFile(directory);
+
     const { stdout } = await exec("yt-dlp", [
+      "--cookies", cookieFile,
       "--dump-single-json",
       "--no-warnings",
       "--no-playlist",
       url
-    ], { timeout: 90000, maxBuffer: 8 * 1024 * 1024 });
+    ], {
+      timeout: 120000,
+      maxBuffer: 8 * 1024 * 1024
+    });
 
     const info = JSON.parse(stdout);
 
@@ -122,11 +169,19 @@ app.get("/api/info", authorized, async (req, res) => {
         webpage_url: info.webpage_url
       }
     });
+
   } catch (error) {
+    console.error("INFO ERROR:", error.message);
+
     res.status(500).json({
       success: false,
-      error: "Could not retrieve video information"
+      error: error.message
     });
+
+  } finally {
+    if (directory) {
+      await rm(directory, { recursive: true, force: true }).catch(() => {});
+    }
   }
 });
 
@@ -161,17 +216,24 @@ app.get("/api/download", authorized, async (req, res) => {
   try {
     directory = await mkdtemp(path.join(os.tmpdir(), "raees-yt-"));
 
+    const cookieFile = await createCookieFile(directory);
     const output = path.join(directory, "%(title).100B.%(ext)s");
 
     const args = [
+      "--cookies", cookieFile,
       "--no-playlist",
       "--no-warnings",
       "--restrict-filenames",
+      "--no-part",
       "-o", output
     ];
 
     if (format === "mp3") {
-      args.push("-x", "--audio-format", "mp3", "--audio-quality", "5");
+      args.push(
+        "-x",
+        "--audio-format", "mp3",
+        "--audio-quality", "5"
+      );
     } else {
       args.push(
         "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
@@ -191,7 +253,7 @@ app.get("/api/download", authorized, async (req, res) => {
       }, 8 * 60 * 1000);
 
       child.stderr.on("data", chunk => {
-        errorText += chunk.toString().slice(-2000);
+        errorText = (errorText + chunk.toString()).slice(-5000);
       });
 
       child.on("error", error => {
@@ -201,12 +263,17 @@ app.get("/api/download", authorized, async (req, res) => {
 
       child.on("close", code => {
         clearTimeout(timer);
-        if (code === 0) resolve();
-        else reject(new Error(errorText || "Download failed"));
+
+        if (code === 0) {
+          resolve();
+        } else {
+          reject(new Error(errorText || "Download failed"));
+        }
       });
     });
 
     const files = await readdir(directory);
+
     const filename = files.find(name =>
       name.toLowerCase().endsWith(`.${format}`)
     );
@@ -218,26 +285,40 @@ app.get("/api/download", authorized, async (req, res) => {
     const file = path.join(directory, filename);
     const details = await stat(file);
 
-    if (details.size > 200 * 1024 * 1024) {
+    if (details.size > MAX_SIZE) {
       throw new Error("File exceeds 200 MB limit");
     }
 
-    res.download(file, filename, async () => {
-      await rm(directory, { recursive: true, force: true });
+    res.download(file, filename, async error => {
+      if (error) {
+        console.error("SEND FILE ERROR:", error.message);
+      }
+
+      await rm(directory, {
+        recursive: true,
+        force: true
+      }).catch(() => {});
     });
 
   } catch (error) {
+    console.error("DOWNLOAD ERROR:", error.message);
+
     if (!res.headersSent) {
       res.status(500).json({
         success: false,
         error: error.message
       });
     }
+
   } finally {
     active--;
+
     if (directory) {
       setTimeout(() => {
-        rm(directory, { recursive: true, force: true }).catch(() => {});
+        rm(directory, {
+          recursive: true,
+          force: true
+        }).catch(() => {});
       }, 60000);
     }
   }
